@@ -5,6 +5,25 @@
 Release History
 ===============
 
+Unreleased
+==========
+
+attribute
+---------
+
+	- Added `bpnetlite.fast_attribute`, fast DeepLIFT/SHAP and PISA engines for `BPNet` models. For a model whose only non-linearities are ReLUs, the rescale rule makes each sequence-reference pair's DeepLIFT backward a fixed linear map, so the engines compute tangermeme's multipliers from a forward and a backward written out by hand: one forward over each sequence and its references, and a backward over the sequence halves only. `deep_lift_shap` attributes the counts, the profile or the profile's negative entropy, and `pisa` one channel of the profile logits, over windows that grow with the receptive field of each output position instead of the full input. In float64 they match tangermeme to about 1e-13. On an RTX 5080, with 8 layers, 2,114 bp inputs and 20 references, DeepLIFT/SHAP is 2.5 to 6 times faster and PISA 9 to 27 times faster, from 512 down to 32 filters.
+	- Added `attribute` and `pisa` to `bpnetlite.attribute`. They use the fast engines for `BPNet` models and tangermeme otherwise. The first sequences are attributed both ways, and if the two disagree (Pearson correlation below 0.9999 or relative L2 distance above 1e-2), or the fast engine raises, a `RuntimeWarning` gives the reason and tangermeme attributes the rest. `attribute` defaults to float64 for the profile, the negative entropy and ChromBPNet models, and lowers tangermeme's batch size on a GPU to what fits in its memory.
+	- Added `NegativeEntropyWrapper`, which attributes `sum(p * log p)` of the predicted profile. It needs tangermeme's DeepLIFT rule for `torch.nn.LogSoftmax` (jmschrei/tangermeme#141), which is newer than tangermeme 1.6.0; without it the negative entropy raises an `ImportError` rather than returning attributions that do not sum to its change.
+	- tangermeme 1.6.0 or later is now required.
+
+
+command line
+------------
+
+	- `bpnet attribute` goes through `bpnetlite.attribute.attribute`, so it uses the fast engine for `BPNet` models; `"fast": false` in its parameters turns that off. `"negative_entropy"` is now a valid `output`.
+	- Added `bpnet pisa`, which writes PISA attributions of one profile channel for each locus to a memory-mapped `.npy` file, a chunk of sequences at a time, alongside the one-hot sequences and the loci's indices.
+
+
 Version 1.1.0
 =============
 
