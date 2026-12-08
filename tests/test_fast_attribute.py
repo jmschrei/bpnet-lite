@@ -20,13 +20,33 @@ from bpnetlite.bpnet import CountWrapper
 from bpnetlite.bpnet import ProfileWrapper
 
 
-WRAPPERS = {"counts": CountWrapper, "profile": ProfileWrapper,
-	"negative_entropy": fast_attribute.NegativeEntropyWrapper}
+# Each target: the output, the profile rule, and the wrapper tangermeme
+# attributes the same thing through.
+TARGETS = {
+	"counts": ("counts", "product", CountWrapper),
+	"profile": ("profile", "product", fast_attribute.ProductProfileWrapper),
+	"profile_rescale": ("profile", "rescale", ProfileWrapper),
+	"negative_entropy": ("negative_entropy", "product",
+		fast_attribute.NegativeEntropyWrapper),
+}
 
 # The negative entropy needs tangermeme's LogSoftmax rule, newer than 1.6.0.
-OUTPUTS = ["counts", "profile", pytest.param("negative_entropy",
-	marks=pytest.mark.skipif(fast_attribute._log_softmax is None,
+OUTPUTS = ["counts", "profile", "profile_rescale", pytest.param(
+	"negative_entropy", marks=pytest.mark.skipif(
+		fast_attribute._log_softmax is None,
 		reason="the installed tangermeme has no LogSoftmax rule"))]
+
+
+def _ours(model, X, target, **kwargs):
+	output, rule, _ = TARGETS[target]
+	return fast_attribute.deep_lift_shap(model, X, output=output,
+		profile_rule=rule, **kwargs)
+
+
+def _theirs(model, X, target, **kwargs):
+	return t_deep_lift_shap(TARGETS[target][2](ControlWrapper(model)), X,
+		additional_nonlinear_ops=fast_attribute.attribution_ops(),
+		warning_threshold=1e9, **kwargs)
 
 
 def _model(n_control_tracks=0, n_outputs=2):
@@ -61,13 +81,10 @@ def model():
 @pytest.mark.parametrize("hypothetical", [True, False])
 def test_deep_lift_shap_matches_tangermeme(model, output, hypothetical):
 	X, references = _data(model)
-	ours = fast_attribute.deep_lift_shap(model, X, output=output,
-		references=references, hypothetical=hypothetical, device="cpu",
-		warning_threshold=None)
-	theirs = t_deep_lift_shap(WRAPPERS[output](ControlWrapper(model)), X,
-		references=references, hypothetical=hypothetical, device="cpu",
-		additional_nonlinear_ops=fast_attribute.attribution_ops(),
-		warning_threshold=1e9)
+	ours = _ours(model, X, output, references=references,
+		hypothetical=hypothetical, device="cpu", warning_threshold=None)
+	theirs = _theirs(model, X, output, references=references,
+		hypothetical=hypothetical, device="cpu")
 
 	assert ours.shape == X.shape and float(theirs.abs().max()) > 0
 	assert _rel(ours, theirs) < 1e-12
@@ -79,12 +96,10 @@ def test_deep_lift_shap_seeds_references_as_tangermeme(model, output):
 	with seed random_state + k on both."""
 
 	X, _ = _data(model)
-	ours = fast_attribute.deep_lift_shap(model, X, output=output, n_shuffles=3,
-		random_state=5, hypothetical=True, device="cpu", warning_threshold=None)
-	theirs = t_deep_lift_shap(WRAPPERS[output](ControlWrapper(model)), X,
-		n_shuffles=3, random_state=5, hypothetical=True, device="cpu",
-		additional_nonlinear_ops=fast_attribute.attribution_ops(),
-		warning_threshold=1e9)
+	ours = _ours(model, X, output, n_shuffles=3, random_state=5,
+		hypothetical=True, device="cpu", warning_threshold=None)
+	theirs = _theirs(model, X, output, n_shuffles=3, random_state=5,
+		hypothetical=True, device="cpu")
 	assert _rel(ours, theirs) < 1e-12
 
 
@@ -99,22 +114,18 @@ def test_deep_lift_shap_fallbacks_match_tangermeme(model, output):
 		pos = model.trimming + 4 * k
 		references[:, k, :, pos] = torch.roll(references[:, k, :, pos], 1, -1)
 
-	ours = fast_attribute.deep_lift_shap(model, X, output=output,
-		references=references, hypothetical=True, device="cpu",
-		warning_threshold=None)
-	theirs = t_deep_lift_shap(WRAPPERS[output](ControlWrapper(model)), X,
-		references=references, hypothetical=True, device="cpu",
-		additional_nonlinear_ops=fast_attribute.attribution_ops(),
-		warning_threshold=1e9)
+	ours = _ours(model, X, output, references=references, hypothetical=True,
+		device="cpu", warning_threshold=None)
+	theirs = _theirs(model, X, output, references=references,
+		hypothetical=True, device="cpu")
 	assert _rel(ours, theirs) < 1e-12
 
 
 @pytest.mark.parametrize("output", OUTPUTS)
 def test_deep_lift_shap_sums_to_the_change_in_output(model, output):
 	X, references = _data(model)
-	_, deltas = fast_attribute.deep_lift_shap(model, X, output=output,
-		references=references, device="cpu", warning_threshold=None,
-		return_deltas=True)
+	_, deltas = _ours(model, X, output, references=references, device="cpu",
+		warning_threshold=None, return_deltas=True)
 	assert float(deltas.abs().max()) < 1e-8
 
 
@@ -146,6 +157,37 @@ def test_deep_lift_shap_rejects_an_unknown_output(model):
 	with pytest.raises(ValueError, match="output"):
 		fast_attribute.deep_lift_shap(model, X, output="logits",
 			references=references, device="cpu")
+
+
+def test_deep_lift_shap_rejects_an_unknown_profile_rule(model):
+	X, references = _data(model)
+	with pytest.raises(ValueError, match="profile_rule"):
+		fast_attribute.deep_lift_shap(model, X, output="profile",
+			profile_rule="midpoint", references=references, device="cpu")
+
+
+def test_product_rule_stays_bounded_where_a_logit_barely_moves(model):
+	"""A logit that moves by just over the rescale rule's 1e-6 cutoff while
+	the softmax changes gives the rescale rule a multiplier of order
+	1 / 1e-6; the product rule's stay of the order of the softmax."""
+
+	M = 6
+	torch.manual_seed(0)
+	z = torch.randn(2, M, dtype=torch.float64)
+	# _head_rule mean-centers each row, so put the near-tie in the centered
+	# logits: the reference moves every position but the first by O(1).
+	v = torch.randn(M, dtype=torch.float64)
+	v[0] = (2e-6 + v[1:].sum() / M) / (1 - 1 / M)
+	z[1] = z[0] + v
+	c = z - z.mean(dim=-1, keepdim=True)
+	assert 1e-6 < float((c[0, 0] - c[1, 0]).abs()) < 3e-6
+	for rule in ("product", "rescale"):
+		_, grad = fast_attribute._head_rule(z, 1, 1, "profile", rule)
+		bound = float(grad.abs().max())
+		if rule == "product":
+			assert bound < 10
+		else:
+			assert bound > 1e3
 
 
 def test_deep_lift_shap_rejects_other_models(model):
@@ -192,12 +234,15 @@ def test_pisa_sums_to_the_change_in_output(model):
 @pytest.mark.parametrize("output", OUTPUTS)
 def test_attribute_fast_path_matches_the_default_path(model, output):
 	X, _ = _data(model, n=4)
+	output, rule, _ = TARGETS[output]
 	with warnings.catch_warnings():
 		warnings.simplefilter("error", RuntimeWarning)
-		fast = bpattr.attribute(model, X, output=output, dtype=torch.float64,
-			n_shuffles=3, device="cpu", warning_threshold=1e9)
-	default = bpattr.attribute(model, X, output=output, fast=False,
-		dtype=torch.float64, n_shuffles=3, device="cpu", warning_threshold=1e9)
+		fast = bpattr.attribute(model, X, output=output, profile_rule=rule,
+			dtype=torch.float64, n_shuffles=3, device="cpu",
+			warning_threshold=1e9)
+	default = bpattr.attribute(model, X, output=output, profile_rule=rule,
+		fast=False, dtype=torch.float64, n_shuffles=3, device="cpu",
+		warning_threshold=1e9)
 	assert _rel(fast, default) < 1e-12
 
 
@@ -232,6 +277,24 @@ def test_attribute_rejects_an_unknown_output(model):
 	X, _ = _data(model)
 	with pytest.raises(ValueError, match="output"):
 		bpattr.attribute(model, X, output="logits", device="cpu")
+
+
+def test_attribute_rejects_an_unknown_profile_rule(model):
+	X, _ = _data(model)
+	with pytest.raises(ValueError, match="profile_rule"):
+		bpattr.attribute(model, X, output="profile", profile_rule="midpoint",
+			device="cpu")
+
+
+@pytest.mark.parametrize("output,rule,dtype", [
+	("counts", "product", torch.float32),
+	("profile", "product", torch.float32),
+	("profile", "rescale", torch.float64)])
+def test_attribute_default_dtype(model, output, rule, dtype):
+	X, _ = _data(model, n=4)
+	ours = bpattr.attribute(model, X, output=output, profile_rule=rule,
+		n_shuffles=3, device="cpu", warning_threshold=1e9)
+	assert ours.dtype == dtype
 
 
 def test_pisa_fast_path_matches_the_default_path(model):

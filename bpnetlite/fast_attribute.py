@@ -19,10 +19,14 @@ forward and a backward written out by hand:
 * The backward runs over the sequence half of each pair only. tangermeme's
   rule for a sequence row reads the reference row's activations, but never
   its gradient.
-* The heads' rules are tangermeme's: the rescale rule over bpnet-lite's
-  `_ProfileLogitScaling` (with its fallback through tangermeme's softmax
-  rule) for the profile, and tangermeme's bilinear, softmax and
-  log-softmax rules for the negative entropy.
+* The heads' rules are tangermeme's. For the profile, ``sum(z *
+  softmax(z))`` of the mean-centered logits z, `profile_rule` picks either
+  tangermeme's midpoint product (bilinear) and softmax rules ("product",
+  the default: what `ProductProfileWrapper` gets) or the rescale rule over
+  bpnet-lite's `_ProfileLogitScaling`, with its fallback through
+  tangermeme's softmax rule ("rescale": what `ProfileWrapper` gets). For
+  the negative entropy, tangermeme's bilinear, softmax and log-softmax
+  rules.
 * PISA. Every output position's gradient at the final residual stream is
   the profile convolution's taps around it, and it reaches only that
   position's receptive field. The backward for a chunk of B output
@@ -46,6 +50,7 @@ import numpy
 import torch
 import torch.nn.functional as F
 
+from tangermeme._deep_lift_utils import _bilinear
 from tangermeme._deep_lift_utils import _softmax
 from tangermeme._deep_lift_utils import _nonlinear
 from tangermeme.deep_lift_shap import BilinearOp
@@ -64,6 +69,7 @@ from .bpnet import _ProfileLogitScaling
 
 
 OUTPUTS = ("counts", "profile", "negative_entropy")
+PROFILE_RULES = ("product", "rescale")
 
 _PISA_MAX_TENSOR_BYTES = 384e6
 
@@ -98,6 +104,38 @@ class _ProfileNegativeEntropy(torch.nn.Module):
 
 	def forward(self, logits):
 		return self.product(self.softmax(logits), self.log_softmax(logits))
+
+
+class ProductProfileWrapper(torch.nn.Module):
+	"""`ProfileWrapper`'s output, ``sum(z * softmax(z))`` over the
+	mean-centered, flattened profile logits z, written with
+	`torch.nn.Softmax` and `BilinearOp` so that tangermeme attributes it with
+	its softmax and midpoint product rules (as cherimoya's and PersonalBPNet's
+	profile wrappers are), instead of the rescale rule over
+	`_ProfileLogitScaling` that `ProfileWrapper` gets.
+
+	The rescale rule treats ``z * softmax(z)`` as elementwise, but the softmax
+	couples every position: where one logit barely moves between a sequence
+	and its reference while the softmax changes, its multiplier
+	``(z_x p_x - z_r p_r) / (z_x - z_r)`` grows without bound. Those
+	multipliers dominate the attributions of the sequences that have them,
+	and amplify rounding: in float32 about 5% of 2,114 bp ChromBPNet
+	attributions then differ from float64 (Pearson < 0.99). The product rule
+	divides by no per-position difference and is exactly conservative.
+	"""
+
+	def __init__(self, model):
+		super().__init__()
+		self.model = model
+		self.flatten = torch.nn.Flatten()
+		self.softmax = torch.nn.Softmax(dim=-1)
+		self.product = BilinearOp("...,...->...")
+
+	def forward(self, X, X_ctl=None, **kwargs):
+		logits = self.flatten(self.model(X, X_ctl, **kwargs)[0])
+		logits = logits - torch.mean(logits, dim=-1, keepdims=True)
+		return self.product(logits, self.softmax(logits)).sum(dim=-1,
+			keepdims=True)
 
 
 class NegativeEntropyWrapper(torch.nn.Module):
@@ -256,10 +294,22 @@ def _seq_half(rule, x, r, grad, dim=-1):
 	return grad_in[:len(x)]
 
 
-def _head_rule(flat, S, K, output):
+def _seq_half_bilinear(left_x, left_r, right_x, right_r, grad):
+	"""The sequence halves of tangermeme's midpoint product rule for the
+	elementwise product ``left * right`` of pairs, with the gradient `grad` at
+	the product: the gradients at left and at right."""
+
+	module = types.SimpleNamespace(left=torch.cat([left_x, left_r]),
+		right=torch.cat([right_x, right_r]), equation="...,...->...")
+	g_left, g_right = _bilinear(module, None, (torch.cat([grad, grad]),))
+	return g_left[:len(left_x)], g_right[:len(right_x)]
+
+
+def _head_rule(flat, S, K, output, profile_rule="product"):
 	"""The profile objective of every row and each pair's gradient at the
 	flattened profile logits, (S * K, M), following tangermeme's rules for
-	`ProfileWrapper` ("profile") or `NegativeEntropyWrapper`
+	`ProductProfileWrapper` ("profile" with profile_rule="product"),
+	`ProfileWrapper` ("profile" with "rescale") or `NegativeEntropyWrapper`
 	("negative_entropy"). flat (S + S * K, M) holds the sequences' rows, then
 	their references'."""
 
@@ -275,7 +325,14 @@ def _head_rule(flat, S, K, output):
 	zx, zr = pairs(flat)
 	px, pr = pairs(p)
 
-	if output == "profile":
+	if output == "profile" and profile_rule == "product":
+		# The midpoint product rule at z * softmax(z), with tangermeme's
+		# softmax rule for the softmax operand; the sum's gradient is 1.
+		y = (flat * p).sum(dim=-1)
+		g_z, g_p = _seq_half_bilinear(zx, zr, px, pr, torch.ones_like(zx))
+		grad = g_z + _seq_half(_softmax, zx, zr, g_p)
+		grad = grad - grad.mean(dim=-1, keepdim=True)
+	elif output == "profile":
 		# The rescale rule over _ProfileLogitScaling, z * softmax(z), whose
 		# fallback is autograd's gradient through the module: the softmax
 		# itself, plus tangermeme's softmax rule on the gradient z.
@@ -306,7 +363,7 @@ def _stem_multipliers(G, z0x, z0r, w, S, K):
 	return F.conv_transpose1d(Gz, w.W0, padding=w.p0)
 
 
-def _dls_step(w, rows, S, K, output, rule_dtype):
+def _dls_step(w, rows, S, K, output, rule_dtype, profile_rule="product"):
 	"""One step of `deep_lift_shap`: the joint rows (S + S * K, 4, L), each
 	sequence then its K references, -> the averaged hypothetical
 	attributions (S, 4, L), deltas (S, K) and outputs y_x (S,), y_r (S, K)."""
@@ -327,7 +384,8 @@ def _dls_step(w, rows, S, K, output, rule_dtype):
 	else:
 		logits = F.conv1d(h, w.Wf, w.bf, padding=w.pf)[:, :, T:L - T]
 		n = logits.shape[1]
-		y, grad = _head_rule(logits.reshape(R, -1).to(rule_dtype), S, K, output)
+		y, grad = _head_rule(logits.reshape(R, -1).to(rule_dtype), S, K, output,
+			profile_rule)
 		y, grad = y.to(h.dtype), grad.to(h.dtype)
 
 		Gl = h.new_zeros(S * K, n, L)
@@ -387,7 +445,8 @@ def _plan(device, per_unit_bytes, max_units, fraction=0.35):
 def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 	n_shuffles=20, hypothetical=False, warning_threshold=0.001,
 	device="cuda", random_state=None, seqs_per_step=None,
-	rule_dtype=torch.float64, return_deltas=False, verbose=False):
+	rule_dtype=torch.float64, return_deltas=False, verbose=False,
+	profile_rule="product"):
 	"""DeepLIFT/SHAP attributions of a BPNet model's counts, profile or
 	negative entropy.
 
@@ -447,6 +506,15 @@ def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 	verbose: bool, optional
 		Show a progress bar. Default is False.
 
+	profile_rule: "product" or "rescale", optional
+		The rule for the profile's ``z * softmax(z)``: tangermeme's midpoint
+		product and softmax rules ("product", as `ProductProfileWrapper`
+		gets), or the rescale rule over `_ProfileLogitScaling` ("rescale",
+		as `ProfileWrapper` gets). The rescale rule's multipliers grow
+		without bound where a logit barely moves (see
+		`ProductProfileWrapper`), so its attributions need float64; the
+		product rule's are accurate in float32. Default is "product".
+
 
 	Returns
 	-------
@@ -455,6 +523,9 @@ def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 
 	if output not in OUTPUTS:
 		raise ValueError("output must be one of {}".format(OUTPUTS))
+	if profile_rule not in PROFILE_RULES:
+		raise ValueError("profile_rule must be one of {}, got {!r}".format(
+			PROFILE_RULES, profile_rule))
 	if output == "negative_entropy":
 		_require_log_softmax()
 
@@ -497,7 +568,8 @@ def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 			rows = rows.pin_memory()
 
 		rows = rows.to(device, non_blocking=True).to(dtype)
-		hyp, delta, _, _ = _dls_step(w, rows, n, K, output, rule_dtype)
+		hyp, delta, _, _ = _dls_step(w, rows, n, K, output, rule_dtype,
+			profile_rule)
 		attr[a:b] = hyp.cpu()
 		deltas[a:b] = delta.cpu()
 

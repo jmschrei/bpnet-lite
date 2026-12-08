@@ -207,7 +207,7 @@ def _fitting_batch_size(model, length, dtype, batch_size, device,
 
 def attribute(model, X, output="counts", fast=True, dtype=None,
 	n_shuffles=20, batch_size=32, device='cuda', random_state=0,
-	warning_threshold=0.001, verbose=False):
+	warning_threshold=0.001, verbose=False, profile_rule="product"):
 	"""Hypothetical DeepLIFT/SHAP attributions of a model's counts, profile or
 	profile negative entropy, through the fast engine where it applies.
 
@@ -240,9 +240,20 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		Whether to use the fast path where it applies. Default is True.
 
 	dtype: torch.dtype or None, optional
-		The dtype to attribute in. None means float64 for the profile and
-		the negative entropy, whose rules divide small differences of the
-		logits, and for ChromBPNet models, and float32 otherwise.
+		The dtype to attribute in. None means float64 for the negative
+		entropy, for the profile with profile_rule="rescale" (whose rules
+		divide small differences of the logits), and for ChromBPNet models,
+		and float32 otherwise.
+
+	profile_rule: "product" or "rescale", optional
+		The DeepLIFT rule for the profile's ``z * softmax(z)``. "product"
+		(default): tangermeme's midpoint product and softmax rules, the
+		default path attributing `fast_attribute.ProductProfileWrapper`.
+		"rescale": the rescale rule over `_ProfileLogitScaling`, the
+		default path attributing `ProfileWrapper`, as before this option.
+		The rescale rule's multipliers grow without bound where a logit
+		barely moves, which makes it unstable in float32; see
+		`fast_attribute.ProductProfileWrapper`. Ignored for other outputs.
 
 	n_shuffles, batch_size, device, random_state, warning_threshold, verbose:
 		As in `deep_lift_shap`. `batch_size` is used by the default path only,
@@ -266,15 +277,22 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 	from bpnetlite.chrombpnet import ChromBPNet
 	from bpnetlite import fast_attribute
 
-	wrappers = {"counts": CountWrapper, "profile": ProfileWrapper,
+	if profile_rule not in fast_attribute.PROFILE_RULES:
+		raise ValueError("profile_rule must be one of {}, got {!r}".format(
+			fast_attribute.PROFILE_RULES, profile_rule))
+
+	profile = (fast_attribute.ProductProfileWrapper
+		if profile_rule == "product" else ProfileWrapper)
+	wrappers = {"counts": CountWrapper, "profile": profile,
 		"negative_entropy": fast_attribute.NegativeEntropyWrapper}
 	if output not in wrappers:
 		raise ValueError("output must be one of {}, got {!r}".format(
 			tuple(wrappers), output))
 
 	if dtype is None:
-		dtype = (torch.float64 if output != "counts"
-			or isinstance(model, ChromBPNet) else torch.float32)
+		float64 = (output == "negative_entropy" or (output == "profile"
+			and profile_rule == "rescale") or isinstance(model, ChromBPNet))
+		dtype = torch.float64 if float64 else torch.float32
 
 	model = model.type(dtype)
 	wrapper = wrappers[output](ControlWrapper(model))
@@ -311,7 +329,8 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		attributions = fast_attribute.deep_lift_shap(model, X, output=output,
 			n_shuffles=n_shuffles, hypothetical=True,
 			warning_threshold=warning_threshold, device=device,
-			random_state=random_state, verbose=verbose)
+			random_state=random_state, verbose=verbose,
+			profile_rule=profile_rule)
 		pearson, rel_l2 = _agreement(attributions[:n], checked)
 		if pearson >= _CHECK_PEARSON_MIN and rel_l2 <= _CHECK_REL_L2_MAX:
 			return attributions

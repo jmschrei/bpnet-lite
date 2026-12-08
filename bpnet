@@ -175,6 +175,7 @@ default_attribute_parameters = {
 	'device': 'cuda',
 	'warning_threshold': 1e-3,
 	'fast': True,
+	'profile_rule': 'product',
 	'skip': False,
 }
 
@@ -829,12 +830,13 @@ elif args.cmd == 'attribute':
 	
 	idxs[~n_idxs] = False
 
-	# Profile and negative-entropy attributions, and ChromBPNet's, run in
-	# float64, and the counts of a BPNet in float32. With `fast`, a BPNet is
-	# attributed by the fast engine, checked against tangermeme on the first
-	# sequences.
+	# Negative-entropy attributions, rescale-rule profile attributions, and
+	# ChromBPNet's run in float64; a BPNet's counts and product-rule
+	# profiles in float32. With `fast`, a BPNet is attributed by the fast
+	# engine, checked against tangermeme on the first sequences.
 	X_attr = attribute(model, X, output=parameters['output'],
 		fast=parameters['fast'],
+		profile_rule=parameters['profile_rule'],
 		n_shuffles=parameters['n_shuffles'],
 		batch_size=parameters['batch_size'],
 		device=parameters['device'],
