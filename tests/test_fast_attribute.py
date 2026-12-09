@@ -30,11 +30,7 @@ TARGETS = {
 		fast_attribute.NegativeEntropyWrapper),
 }
 
-# The negative entropy needs tangermeme's LogSoftmax rule, newer than 1.6.0.
-OUTPUTS = ["counts", "profile", "profile_rescale", pytest.param(
-	"negative_entropy", marks=pytest.mark.skipif(
-		fast_attribute._log_softmax is None,
-		reason="the installed tangermeme has no LogSoftmax rule"))]
+OUTPUTS = ["counts", "profile", "profile_rescale", "negative_entropy"]
 
 
 def _ours(model, X, target, **kwargs):

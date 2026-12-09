@@ -51,17 +51,12 @@ import torch
 import torch.nn.functional as F
 
 from tangermeme._deep_lift_utils import _bilinear
+from tangermeme._deep_lift_utils import _log_softmax
 from tangermeme._deep_lift_utils import _softmax
 from tangermeme._deep_lift_utils import _nonlinear
 from tangermeme.deep_lift_shap import BilinearOp
 from tangermeme.ersatz import dinucleotide_shuffle
 from tqdm import tqdm
-
-try:
-	from tangermeme._deep_lift_utils import _log_softmax
-except ImportError:
-	# tangermeme 1.6.0 and earlier have no rule for torch.nn.LogSoftmax.
-	_log_softmax = None
 
 from .bpnet import BPNet
 from .bpnet import ControlWrapper
@@ -77,19 +72,6 @@ _PISA_MAX_TENSOR_BYTES = 384e6
 ###############################################################################
 # Wrappers and rules for running the same attributions through tangermeme
 ###############################################################################
-
-
-def _require_log_softmax():
-	"""Raise unless the installed tangermeme has its DeepLIFT rule for
-	`torch.nn.LogSoftmax`, which the negative entropy needs. Without it
-	tangermeme treats the log-softmax as linear, and the attributions do not
-	sum to the change in the negative entropy."""
-
-	if _log_softmax is None:
-		raise ImportError("Attributing the negative entropy needs tangermeme's "
-			"DeepLIFT rule for torch.nn.LogSoftmax, which tangermeme 1.6.0 and "
-			"earlier do not have. Install a later tangermeme release, or "
-			"tangermeme from its main branch.")
 
 
 class _ProfileNegativeEntropy(torch.nn.Module):
@@ -148,7 +130,6 @@ class NegativeEntropyWrapper(torch.nn.Module):
 	"""
 
 	def __init__(self, model):
-		_require_log_softmax()
 		super().__init__()
 		self.model = model
 		self.flatten = torch.nn.Flatten()
@@ -526,8 +507,6 @@ def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 	if profile_rule not in PROFILE_RULES:
 		raise ValueError("profile_rule must be one of {}, got {!r}".format(
 			PROFILE_RULES, profile_rule))
-	if output == "negative_entropy":
-		_require_log_softmax()
 
 	device = torch.device(device)
 	dtype = next(model.parameters()).dtype

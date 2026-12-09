@@ -19,7 +19,7 @@ setup(
         "tqdm >= 4.64.1",
         "seaborn >= 0.11.2",
         "modisco >= 2.0.0",
-        "tangermeme >= 1.6.0",
+        "tangermeme >= 1.7.0",
 		"macs3",
         "bam2bw"
     ],

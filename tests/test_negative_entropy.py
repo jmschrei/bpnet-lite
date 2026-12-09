@@ -1,5 +1,5 @@
 # test_negative_entropy.py
-# Tests of NegativeEntropyWrapper, whose torch.nn.LogSoftmax needs
+# Tests of NegativeEntropyWrapper, whose torch.nn.LogSoftmax uses
 # tangermeme's DeepLIFT rule. The rule's own tests are in tangermeme.
 
 import pytest
@@ -9,16 +9,11 @@ from tangermeme.deep_lift_shap import deep_lift_shap as t_deep_lift_shap
 from tangermeme.ersatz import dinucleotide_shuffle
 from tangermeme.utils import random_one_hot
 
-from bpnetlite import fast_attribute
 from bpnetlite.attribute import deep_lift_shap
 from bpnetlite.bpnet import BPNet
 from bpnetlite.bpnet import ControlWrapper
 from bpnetlite.fast_attribute import NegativeEntropyWrapper
 from bpnetlite.fast_attribute import attribution_ops
-
-
-needs_rule = pytest.mark.skipif(fast_attribute._log_softmax is None,
-	reason="the installed tangermeme has no LogSoftmax rule")
 
 
 def _linear(module, grad_input, grad_output):
@@ -62,7 +57,6 @@ def _deltas(model, X, references, ops):
 		/ dy.abs())
 
 
-@needs_rule
 def test_negative_entropy_is_the_mean_log_probability():
 	model = _model()
 	X, _ = _data(model, 2, 1)
@@ -73,7 +67,6 @@ def test_negative_entropy_is_the_mean_log_probability():
 		expected)
 
 
-@needs_rule
 @pytest.mark.filterwarnings("ignore:Convergence deltas")
 def test_negative_entropy_converges_with_the_rule():
 	"""The wrapper's attributions sum to the change in its output with
@@ -88,7 +81,6 @@ def test_negative_entropy_converges_with_the_rule():
 	assert float(_deltas(model, X, references, without).max()) > 1e-2
 
 
-@needs_rule
 def test_bpnetlite_deep_lift_shap_matches_tangermeme():
 	model = _model()
 	X, references = _data(model, 2, 3)
@@ -101,17 +93,3 @@ def test_bpnetlite_deep_lift_shap_matches_tangermeme():
 		additional_nonlinear_ops=attribution_ops(), warning_threshold=1e9)
 	assert torch.allclose(ours, expected, rtol=0, atol=1e-12)
 
-
-def test_negative_entropy_raises_without_the_rule(monkeypatch):
-	"""On a tangermeme without the rule, the negative entropy raises instead
-	of returning attributions that do not sum to its change."""
-
-	monkeypatch.setattr(fast_attribute, "_log_softmax", None)
-	model = _model()
-	X, references = _data(model, 1, 2)
-
-	with pytest.raises(ImportError, match="LogSoftmax"):
-		NegativeEntropyWrapper(ControlWrapper(model))
-	with pytest.raises(ImportError, match="LogSoftmax"):
-		fast_attribute.deep_lift_shap(model, X, output="negative_entropy",
-			references=references, device="cpu")
