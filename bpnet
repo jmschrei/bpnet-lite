@@ -175,6 +175,8 @@ default_attribute_parameters = {
 	'device': 'cuda',
 	'warning_threshold': 1e-3,
 	'fast': True,
+	# 'rescale' is the incorrect rule bpnet-lite 1.1.0 and earlier used, kept
+	# only to reproduce those attributions; it warns when used.
 	'profile_rule': 'product',
 	'skip': False,
 }

@@ -17,15 +17,23 @@ from bpnetlite import fast_attribute
 from bpnetlite.bpnet import BPNet
 from bpnetlite.bpnet import ControlWrapper
 from bpnetlite.bpnet import CountWrapper
+from bpnetlite.bpnet import LegacyProfileRuleWarning
 from bpnetlite.bpnet import ProfileWrapper
+
+
+# The legacy rule warns wherever it is used; the tests that check that
+# catch it themselves.
+pytestmark = pytest.mark.filterwarnings(
+	"ignore::bpnetlite.bpnet.LegacyProfileRuleWarning")
 
 
 # Each target: the output, the profile rule, and the wrapper tangermeme
 # attributes the same thing through.
 TARGETS = {
 	"counts": ("counts", "product", CountWrapper),
-	"profile": ("profile", "product", fast_attribute.ProductProfileWrapper),
-	"profile_rescale": ("profile", "rescale", ProfileWrapper),
+	"profile": ("profile", "product", ProfileWrapper),
+	"profile_rescale": ("profile", "rescale",
+		lambda m: ProfileWrapper(m, profile_rule="rescale")),
 	"negative_entropy": ("negative_entropy", "product",
 		fast_attribute.NegativeEntropyWrapper),
 }
@@ -186,6 +194,55 @@ def test_product_rule_stays_bounded_where_a_logit_barely_moves(model):
 			assert bound > 1e3
 
 
+@pytest.mark.parametrize("rule", ["product", "rescale"])
+def test_profile_wrapper_output_does_not_depend_on_the_rule(model, rule):
+	"""The rule changes the modules, not the output, sum(z * softmax(z))
+	of the mean-centered, flattened logits."""
+
+	X, _ = _data(model)
+	with torch.no_grad():
+		z = ControlWrapper(model)(X)[0].flatten(1)
+		z = z - z.mean(dim=-1, keepdim=True)
+		expected = (z * torch.softmax(z, dim=-1)).sum(dim=-1, keepdim=True)
+		y = ProfileWrapper(ControlWrapper(model), profile_rule=rule)(X)
+	torch.testing.assert_close(y, expected)
+
+
+def test_profile_wrapper_rejects_an_unknown_profile_rule(model):
+	with pytest.raises(ValueError, match="profile_rule"):
+		ProfileWrapper(model, profile_rule="midpoint")
+
+
+def test_the_legacy_rule_warns_wherever_it_is_used(model):
+	X, references = _data(model, n=4)
+	with pytest.warns(LegacyProfileRuleWarning, match="incorrect"):
+		ProfileWrapper(model, profile_rule="rescale")
+	with pytest.warns(LegacyProfileRuleWarning, match="incorrect"):
+		fast_attribute.deep_lift_shap(model, X, output="profile",
+			profile_rule="rescale", references=references, device="cpu",
+			warning_threshold=None)
+	with warnings.catch_warnings(record=True) as caught:
+		warnings.simplefilter("always")
+		bpattr.attribute(model, X, output="profile", profile_rule="rescale",
+			n_shuffles=3, device="cpu", warning_threshold=1e9)
+	legacy = [w for w in caught if w.category is LegacyProfileRuleWarning]
+	assert len(legacy) == 1
+
+
+def test_the_product_rule_does_not_warn(model):
+	X, references = _data(model, n=4)
+	with warnings.catch_warnings():
+		warnings.simplefilter("error", LegacyProfileRuleWarning)
+		ProfileWrapper(model)
+		fast_attribute.deep_lift_shap(model, X, output="profile",
+			references=references, device="cpu", warning_threshold=None)
+		bpattr.attribute(model, X, output="profile", n_shuffles=3,
+			device="cpu", warning_threshold=1e9)
+		# The rule is checked, not warned about, for other outputs.
+		bpattr.attribute(model, X, output="counts", profile_rule="rescale",
+			n_shuffles=3, device="cpu", warning_threshold=1e9)
+
+
 def test_deep_lift_shap_rejects_other_models(model):
 	X, references = _data(model)
 	with pytest.raises(TypeError):
@@ -242,6 +299,38 @@ def test_attribute_fast_path_matches_the_default_path(model, output):
 	assert _rel(fast, default) < 1e-12
 
 
+@pytest.mark.parametrize("output", OUTPUTS)
+def test_attribute_non_hypothetical_matches_tangermeme(model, output):
+	"""With hypothetical=False, both paths give tangermeme's attributions,
+	averaged over the references."""
+
+	X, _ = _data(model, n=4)
+	target, rule, _ = TARGETS[output]
+	kwargs = dict(output=target, profile_rule=rule, dtype=torch.float64,
+		n_shuffles=3, device="cpu", warning_threshold=1e9, hypothetical=False)
+	fast = bpattr.attribute(model, X, **kwargs)
+	default = bpattr.attribute(model, X, fast=False, **kwargs)
+	theirs = _theirs(model, X, output, n_shuffles=3, random_state=0,
+		device="cpu")
+
+	assert _rel(fast, theirs) < 1e-12
+	assert _rel(default, theirs) < 1e-12
+
+
+def test_bpnetlite_deep_lift_shap_on_profile_wrapper_is_the_product_rule(model):
+	"""Calling deep_lift_shap on a ProfileWrapper directly, as the
+	tutorials did, now gets the product rule, as the fast engine does."""
+
+	X, references = _data(model)
+	ours = fast_attribute.deep_lift_shap(model, X, output="profile",
+		references=references, hypothetical=True, device="cpu",
+		warning_threshold=None)
+	direct = bpattr.deep_lift_shap(ProfileWrapper(ControlWrapper(model)), X,
+		references=references, hypothetical=True, device="cpu",
+		warning_threshold=1e9)
+	assert _rel(direct, ours) < 1e-12
+
+
 def test_attribute_falls_back_when_the_fast_path_raises(model, monkeypatch):
 	def broken(*args, **kwargs):
 		raise RuntimeError("broken")
@@ -291,6 +380,17 @@ def test_attribute_default_dtype(model, output, rule, dtype):
 	ours = bpattr.attribute(model, X, output=output, profile_rule=rule,
 		n_shuffles=3, device="cpu", warning_threshold=1e9)
 	assert ours.dtype == dtype
+
+
+def test_attribute_and_pisa_leave_the_model_dtype(model):
+	model = model.float()
+	X, _ = _data(model, n=4)
+	bpattr.attribute(model, X, output="profile", dtype=torch.float64,
+		n_shuffles=2, device="cpu", warning_threshold=1e9)
+	assert next(model.parameters()).dtype == torch.float32
+	bpattr.pisa(model, X[:1], dtype=torch.float64, n_shuffles=2,
+		device="cpu", warning_threshold=1e9)
+	assert next(model.parameters()).dtype == torch.float32
 
 
 def test_pisa_fast_path_matches_the_default_path(model):

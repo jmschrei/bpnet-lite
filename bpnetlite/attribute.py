@@ -207,9 +207,10 @@ def _fitting_batch_size(model, length, dtype, batch_size, device,
 
 def attribute(model, X, output="counts", fast=True, dtype=None,
 	n_shuffles=20, batch_size=32, device='cuda', random_state=0,
-	warning_threshold=0.001, verbose=False, profile_rule="product"):
-	"""Hypothetical DeepLIFT/SHAP attributions of a model's counts, profile or
-	profile negative entropy, through the fast engine where it applies.
+	warning_threshold=0.001, verbose=False, profile_rule="product",
+	hypothetical=True):
+	"""DeepLIFT/SHAP attributions of a model's counts, profile or profile
+	negative entropy, through the fast engine where it applies.
 
 	The model is given all-zero control tracks by `ControlWrapper` and
 	wrapped in `CountWrapper`, `ProfileWrapper` or `NegativeEntropyWrapper`.
@@ -228,7 +229,8 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 	Parameters
 	----------
 	model: bpnetlite.bpnet.BPNet or bpnetlite.chrombpnet.ChromBPNet
-		The model. It is cast to `dtype` in place.
+		The model. It is attributed in `dtype` and returned to its own
+		dtype afterwards.
 
 	X: torch.Tensor, shape=(n, 4, length)
 		One-hot encoded sequences.
@@ -246,14 +248,18 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		and float32 otherwise.
 
 	profile_rule: "product" or "rescale", optional
-		The DeepLIFT rule for the profile's ``z * softmax(z)``. "product"
-		(default): tangermeme's midpoint product and softmax rules, the
-		default path attributing `fast_attribute.ProductProfileWrapper`.
-		"rescale": the rescale rule over `_ProfileLogitScaling`, the
-		default path attributing `ProfileWrapper`, as before this option.
-		The rescale rule's multipliers grow without bound where a logit
-		barely moves, which makes it unstable in float32; see
-		`fast_attribute.ProductProfileWrapper`. Ignored for other outputs.
+		The DeepLIFT rule for the profile's ``z * softmax(z)``, as in
+		`bpnetlite.bpnet.ProfileWrapper`. "product" (default) is correct.
+		"rescale" is the rule bpnet-lite 1.1.0 and earlier used, which is
+		incorrect and kept only to reproduce those attributions; it raises
+		a `bpnetlite.bpnet.LegacyProfileRuleWarning`. Ignored for other
+		outputs.
+
+	hypothetical: bool, optional
+		Whether to return hypothetical attributions, which are multiplied by
+		the one-hot sequence to give each observed nucleotide's attribution,
+		or the attributions themselves, averaged over the references.
+		Default is True.
 
 	n_shuffles, batch_size, device, random_state, warning_threshold, verbose:
 		As in `deep_lift_shap`. `batch_size` is used by the default path only,
@@ -264,8 +270,21 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 	Returns
 	-------
 	attributions: torch.Tensor, shape=(n, 4, length)
-		The hypothetical attributions.
+		The attributions.
 	"""
+
+	original = next(model.parameters()).dtype
+	try:
+		return _attribute(model, X, output, fast, dtype, n_shuffles,
+			batch_size, device, random_state, warning_threshold, verbose,
+			profile_rule, hypothetical)
+	finally:
+		model.type(original)
+
+
+def _attribute(model, X, output, fast, dtype, n_shuffles, batch_size, device,
+	random_state, warning_threshold, verbose, profile_rule, hypothetical):
+	"""`attribute`, which leaves the model in `dtype`."""
 
 	import warnings
 	import numpy
@@ -273,21 +292,23 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 	from bpnetlite.bpnet import BPNet
 	from bpnetlite.bpnet import ControlWrapper
 	from bpnetlite.bpnet import CountWrapper
+	from bpnetlite.bpnet import LegacyProfileRuleWarning
 	from bpnetlite.bpnet import ProfileWrapper
+	from bpnetlite.bpnet import _check_profile_rule
 	from bpnetlite.chrombpnet import ChromBPNet
 	from bpnetlite import fast_attribute
 
-	if profile_rule not in fast_attribute.PROFILE_RULES:
-		raise ValueError("profile_rule must be one of {}, got {!r}".format(
-			fast_attribute.PROFILE_RULES, profile_rule))
-
-	profile = (fast_attribute.ProductProfileWrapper
-		if profile_rule == "product" else ProfileWrapper)
-	wrappers = {"counts": CountWrapper, "profile": profile,
+	wrappers = {"counts": CountWrapper,
+		"profile": lambda m: ProfileWrapper(m, profile_rule=profile_rule),
 		"negative_entropy": fast_attribute.NegativeEntropyWrapper}
 	if output not in wrappers:
 		raise ValueError("output must be one of {}, got {!r}".format(
 			tuple(wrappers), output))
+
+	# Warn about the legacy rule once, here, rather than from the wrapper
+	# and the fast engine as well.
+	if output == "profile" or profile_rule not in fast_attribute.PROFILE_RULES:
+		_check_profile_rule(profile_rule, stacklevel=4)
 
 	if dtype is None:
 		float64 = (output == "negative_entropy" or (output == "profile"
@@ -295,7 +316,9 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		dtype = torch.float64 if float64 else torch.float32
 
 	model = model.type(dtype)
-	wrapper = wrappers[output](ControlWrapper(model))
+	with warnings.catch_warnings():
+		warnings.simplefilter("ignore", LegacyProfileRuleWarning)
+		wrapper = wrappers[output](ControlWrapper(model))
 	X = X.type(dtype)
 
 	# Both paths draw reference k of every sequence with the seed
@@ -307,7 +330,7 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		device)
 
 	def default(X_):
-		return deep_lift_shap(wrapper, X_, hypothetical=True,
+		return deep_lift_shap(wrapper, X_, hypothetical=hypothetical,
 			n_shuffles=n_shuffles, batch_size=batch_size, device=device,
 			random_state=random_state, verbose=verbose,
 			warning_threshold=warning_threshold)
@@ -326,11 +349,14 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		torch.cuda.empty_cache()
 
 	try:
-		attributions = fast_attribute.deep_lift_shap(model, X, output=output,
-			n_shuffles=n_shuffles, hypothetical=True,
-			warning_threshold=warning_threshold, device=device,
-			random_state=random_state, verbose=verbose,
-			profile_rule=profile_rule)
+		with warnings.catch_warnings():
+			warnings.simplefilter("ignore", LegacyProfileRuleWarning)
+			attributions = fast_attribute.deep_lift_shap(model, X,
+				output=output, n_shuffles=n_shuffles, hypothetical=hypothetical,
+				warning_threshold=warning_threshold, device=device,
+				random_state=random_state, verbose=verbose,
+				profile_rule=profile_rule)
+
 		pearson, rel_l2 = _agreement(attributions[:n], checked)
 		if pearson >= _CHECK_PEARSON_MIN and rel_l2 <= _CHECK_REL_L2_MAX:
 			return attributions
@@ -344,7 +370,7 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 
 	warnings.warn("attribute is using the default path because the fast path "
 		"{}. Pass fast=False to skip the fast path.".format(reason),
-		RuntimeWarning, stacklevel=2)
+		RuntimeWarning, stacklevel=3)
 	return torch.cat([checked, default(X[n:])])
 
 
@@ -370,7 +396,8 @@ def pisa(model, X, channel=0, fast=True, check=True, dtype=torch.float32,
 	Parameters
 	----------
 	model: bpnetlite.bpnet.BPNet or bpnetlite.chrombpnet.ChromBPNet
-		The model. It is cast to `dtype` in place.
+		The model. It is attributed in `dtype` and returned to its own
+		dtype afterwards.
 
 	X: torch.Tensor, shape=(n, 4, length)
 		One-hot encoded sequences.
@@ -403,6 +430,19 @@ def pisa(model, X, channel=0, fast=True, check=True, dtype=torch.float32,
 	attributions: torch.Tensor, shape=(n, out_length, 4, length)
 		The hypothetical attributions.
 	"""
+
+	original = next(model.parameters()).dtype
+	try:
+		return _pisa(model, X, channel, fast, check, dtype, n_shuffles,
+			batch_size, device, random_state, warning_threshold, verbose,
+			return_path)
+	finally:
+		model.type(original)
+
+
+def _pisa(model, X, channel, fast, check, dtype, n_shuffles, batch_size,
+	device, random_state, warning_threshold, verbose, return_path):
+	"""`pisa`, which leaves the model in `dtype`."""
 
 	import warnings
 
@@ -466,7 +506,7 @@ def pisa(model, X, channel=0, fast=True, check=True, dtype=torch.float32,
 
 	warnings.warn("pisa is using the default path because the fast path {}. "
 		"Pass fast=False to skip the fast path.".format(reason),
-		RuntimeWarning, stacklevel=2)
+		RuntimeWarning, stacklevel=3)
 	if len(X) == 1:
 		return finish(checked, "default")
 

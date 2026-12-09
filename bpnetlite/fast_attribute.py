@@ -20,13 +20,13 @@ forward and a backward written out by hand:
   rule for a sequence row reads the reference row's activations, but never
   its gradient.
 * The heads' rules are tangermeme's. For the profile, ``sum(z *
-  softmax(z))`` of the mean-centered logits z, `profile_rule` picks either
+  softmax(z))`` of the mean-centered logits z, `profile_rule` picks
   tangermeme's midpoint product (bilinear) and softmax rules ("product",
-  the default: what `ProductProfileWrapper` gets) or the rescale rule over
-  bpnet-lite's `_ProfileLogitScaling`, with its fallback through
-  tangermeme's softmax rule ("rescale": what `ProfileWrapper` gets). For
-  the negative entropy, tangermeme's bilinear, softmax and log-softmax
-  rules.
+  the default and correct), or, for legacy compatibility only, the
+  incorrect rescale rule over bpnet-lite's `_ProfileLogitScaling`, with
+  its fallback through tangermeme's softmax rule ("rescale"); these are
+  what `ProfileWrapper(..., profile_rule=...)` gets. For the negative
+  entropy, tangermeme's bilinear, softmax and log-softmax rules.
 * PISA. Every output position's gradient at the final residual stream is
   the profile convolution's taps around it, and it reaches only that
   position's receptive field. The backward for a chunk of B output
@@ -60,11 +60,12 @@ from tqdm import tqdm
 
 from .bpnet import BPNet
 from .bpnet import ControlWrapper
+from .bpnet import PROFILE_RULES
 from .bpnet import _ProfileLogitScaling
+from .bpnet import _check_profile_rule
 
 
 OUTPUTS = ("counts", "profile", "negative_entropy")
-PROFILE_RULES = ("product", "rescale")
 
 _PISA_MAX_TENSOR_BYTES = 384e6
 
@@ -86,38 +87,6 @@ class _ProfileNegativeEntropy(torch.nn.Module):
 
 	def forward(self, logits):
 		return self.product(self.softmax(logits), self.log_softmax(logits))
-
-
-class ProductProfileWrapper(torch.nn.Module):
-	"""`ProfileWrapper`'s output, ``sum(z * softmax(z))`` over the
-	mean-centered, flattened profile logits z, written with
-	`torch.nn.Softmax` and `BilinearOp` so that tangermeme attributes it with
-	its softmax and midpoint product rules (as cherimoya's and PersonalBPNet's
-	profile wrappers are), instead of the rescale rule over
-	`_ProfileLogitScaling` that `ProfileWrapper` gets.
-
-	The rescale rule treats ``z * softmax(z)`` as elementwise, but the softmax
-	couples every position: where one logit barely moves between a sequence
-	and its reference while the softmax changes, its multiplier
-	``(z_x p_x - z_r p_r) / (z_x - z_r)`` grows without bound. Those
-	multipliers dominate the attributions of the sequences that have them,
-	and amplify rounding: in float32 about 5% of 2,114 bp ChromBPNet
-	attributions then differ from float64 (Pearson < 0.99). The product rule
-	divides by no per-position difference and is exactly conservative.
-	"""
-
-	def __init__(self, model):
-		super().__init__()
-		self.model = model
-		self.flatten = torch.nn.Flatten()
-		self.softmax = torch.nn.Softmax(dim=-1)
-		self.product = BilinearOp("...,...->...")
-
-	def forward(self, X, X_ctl=None, **kwargs):
-		logits = self.flatten(self.model(X, X_ctl, **kwargs)[0])
-		logits = logits - torch.mean(logits, dim=-1, keepdims=True)
-		return self.product(logits, self.softmax(logits)).sum(dim=-1,
-			keepdims=True)
 
 
 class NegativeEntropyWrapper(torch.nn.Module):
@@ -289,8 +258,8 @@ def _seq_half_bilinear(left_x, left_r, right_x, right_r, grad):
 def _head_rule(flat, S, K, output, profile_rule="product"):
 	"""The profile objective of every row and each pair's gradient at the
 	flattened profile logits, (S * K, M), following tangermeme's rules for
-	`ProductProfileWrapper` ("profile" with profile_rule="product"),
-	`ProfileWrapper` ("profile" with "rescale") or `NegativeEntropyWrapper`
+	`ProfileWrapper` with that `profile_rule` ("profile") or
+	`NegativeEntropyWrapper`
 	("negative_entropy"). flat (S + S * K, M) holds the sequences' rows, then
 	their references'."""
 
@@ -488,13 +457,14 @@ def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 		Show a progress bar. Default is False.
 
 	profile_rule: "product" or "rescale", optional
-		The rule for the profile's ``z * softmax(z)``: tangermeme's midpoint
-		product and softmax rules ("product", as `ProductProfileWrapper`
-		gets), or the rescale rule over `_ProfileLogitScaling` ("rescale",
-		as `ProfileWrapper` gets). The rescale rule's multipliers grow
-		without bound where a logit barely moves (see
-		`ProductProfileWrapper`), so its attributions need float64; the
-		product rule's are accurate in float32. Default is "product".
+		The rule for the profile's ``z * softmax(z)``, as in
+		`bpnetlite.bpnet.ProfileWrapper`. "product" (default) is
+		tangermeme's midpoint product and softmax rules, and is correct.
+		"rescale" is the rescale rule over `_ProfileLogitScaling`, which is
+		incorrect and kept only to reproduce attributions from bpnet-lite
+		1.1.0 and earlier; it raises a `LegacyProfileRuleWarning`, and its
+		multipliers grow without bound where a logit barely moves, so it
+		needs float64. Ignored for other outputs.
 
 
 	Returns
@@ -504,9 +474,10 @@ def deep_lift_shap(model, X, output="counts", references=dinucleotide_shuffle,
 
 	if output not in OUTPUTS:
 		raise ValueError("output must be one of {}".format(OUTPUTS))
-	if profile_rule not in PROFILE_RULES:
-		raise ValueError("profile_rule must be one of {}, got {!r}".format(
-			PROFILE_RULES, profile_rule))
+	# The legacy rule warns only where it is used. stacklevel 4 skips this
+	# function and torch.no_grad's wrapper to point at the caller.
+	if output == "profile" or profile_rule not in PROFILE_RULES:
+		_check_profile_rule(profile_rule, stacklevel=4)
 
 	device = torch.device(device)
 	dtype = next(model.parameters()).dtype

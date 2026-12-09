@@ -8,9 +8,10 @@ stranded control track and makes predictions for stranded outputs.
 """
 
 import h5py
-import time 
+import time
 import numpy
 import torch
+import warnings
 
 from .losses import MNLLLoss
 from .losses import log1pMSELoss
@@ -22,6 +23,7 @@ from .logging import Logger
 
 from tqdm import tqdm
 
+from tangermeme.deep_lift_shap import BilinearOp
 from tangermeme.predict import predict
 
 #torch.backends.cudnn.benchmark = True	
@@ -52,16 +54,47 @@ class ControlWrapper(torch.nn.Module):
 		return self.model(X, X_ctl)
 	
 
-class _ProfileLogitScaling(torch.nn.Module):
-	"""This ugly class is necessary because of Captum.
+PROFILE_RULES = ("product", "rescale")
+"""The DeepLIFT rules for the profile's ``z * softmax(z)``. "product" is
+correct; "rescale" is kept only to reproduce attributions from bpnet-lite
+1.1.0 and earlier."""
 
-	Captum internally registers classes as linear or non-linear. Because the
-	profile wrapper performs some non-linear operations, those operations must
-	be registered as such. However, the inputs to the wrapper are not the
-	logits that are being modified in a non-linear manner but rather the
-	original sequence that is subsequently run through the model. Hence, this
-	object will contain all of the operations performed on the logits and
-	can be registered.
+
+class LegacyProfileRuleWarning(UserWarning):
+	"""Warns that the profile is attributed with the incorrect rescale rule,
+	``profile_rule="rescale"``."""
+
+
+_RESCALE_WARNING = ("profile_rule='rescale' attributes the profile with the "
+	"rescale rule over z * softmax(z), which is incorrect: the rescale rule "
+	"holds only for elementwise operations, and the softmax couples every "
+	"position. It credits logits that barely move with changes that other "
+	"logits caused, with multipliers that grow without bound, and its "
+	"attributions need not sum to the change in the output. Use it only to "
+	"reproduce attributions from bpnet-lite 1.1.0 and earlier; the default, "
+	"profile_rule='product', is correct.")
+
+
+def _check_profile_rule(profile_rule, stacklevel=3):
+	"""Raise on an unknown profile rule, and warn on the legacy one."""
+
+	if profile_rule not in PROFILE_RULES:
+		raise ValueError("profile_rule must be one of {}, got {!r}".format(
+			PROFILE_RULES, profile_rule))
+
+	if profile_rule == "rescale":
+		warnings.warn(_RESCALE_WARNING, LegacyProfileRuleWarning,
+			stacklevel=stacklevel)
+
+
+class _ProfileLogitScaling(torch.nn.Module):
+	"""``logits * softmax(logits)`` as one module, for the legacy rescale
+	rule of `ProfileWrapper(..., profile_rule="rescale")`.
+
+	tangermeme picks a DeepLIFT rule by module type, and bpnet-lite registers
+	the rescale rule for this type. That treats the operation as elementwise,
+	which it is not, because the softmax couples every position; see
+	`ProfileWrapper`.
 
 
 	Parameters
@@ -83,28 +116,61 @@ class ProfileWrapper(torch.nn.Module):
 	"""A wrapper class that returns transformed profiles.
 
 	This class takes in a trained model and returns the weighted softmaxed
-	outputs of the first dimension. Specifically, it takes the predicted
-	"logits" and takes the dot product between them and the softmaxed versions
-	of those logits. This is for convenience when using captum to calculate
-	attribution scores.
+	outputs of the first dimension. Specifically, it takes the mean-centered,
+	flattened profile logits z and returns ``sum(z * softmax(z))``, the
+	profile objective that DeepLIFT/SHAP attributes.
+
+	The output is the same for both rules; they differ in the modules it is
+	built from, and so in the DeepLIFT rules tangermeme applies.
+
+	* "product" (default) builds it from `torch.nn.Softmax` and tangermeme's
+	  `BilinearOp`, so the product ``z * p`` gets the midpoint product rule
+	  and ``p = softmax(z)`` the softmax rule, which accounts for every
+	  position's effect on every probability. The attributions sum to the
+	  change in the output, and are accurate in float32.
+	* "rescale" (legacy, incorrect) builds it from `_ProfileLogitScaling`,
+	  which gets the rescale rule: the multiplier of position i is
+	  ``(z_x p_x - z_r p_r) / (z_x - z_r)`` at i alone. That is DeepLIFT's
+	  rule for an elementwise operation, and ``z_i * softmax(z)_i`` depends
+	  on every logit. A logit that barely moves while the softmax changes is
+	  credited with the change other logits caused, with a multiplier that
+	  grows as one over its change, and a logit that does not move is
+	  credited with nothing even when its term changes. This is what
+	  bpnet-lite 1.1.0 and earlier used, and it is kept only to reproduce
+	  those attributions. Constructing it raises a
+	  `LegacyProfileRuleWarning`.
 
 	Parameters
 	----------
 	model: torch.nn.Module
 		A torch model to be wrapped.
+
+	profile_rule: "product" or "rescale", optional
+		The DeepLIFT rule for ``z * softmax(z)``. Default is "product".
 	"""
 
-	def __init__(self, model):
+	def __init__(self, model, profile_rule="product"):
+		_check_profile_rule(profile_rule)
 		super(ProfileWrapper, self).__init__()
 		self.model = model
+		self.profile_rule = profile_rule
 		self.flatten = torch.nn.Flatten()
-		self.scaling = _ProfileLogitScaling()
+		if profile_rule == "product":
+			self.softmax = torch.nn.Softmax(dim=-1)
+			self.product = BilinearOp("...,...->...")
+		else:
+			self.scaling = _ProfileLogitScaling()
 
 	def forward(self, X, X_ctl=None, **kwargs):
 		logits = self.model(X, X_ctl, **kwargs)[0]
 		logits = self.flatten(logits)
 		logits = logits - torch.mean(logits, dim=-1, keepdims=True)
-		return self.scaling(logits).sum(dim=-1, keepdims=True)
+		if self.profile_rule == "product":
+			y = self.product(logits, self.softmax(logits))
+		else:
+			y = self.scaling(logits)
+
+		return y.sum(dim=-1, keepdims=True)
 
 
 class CountWrapper(torch.nn.Module):
