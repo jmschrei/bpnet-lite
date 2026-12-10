@@ -5,6 +5,29 @@
 Release History
 ===============
 
+Unreleased
+==========
+
+attribute
+---------
+
+	- Added `bpnetlite.fast_attribute`, fast DeepLIFT/SHAP and PISA engines for `BPNet` models. For a model whose only non-linearities are ReLUs, the rescale rule makes each sequence-reference pair's DeepLIFT backward a fixed linear map, so the engines compute tangermeme's multipliers from a forward and a backward written out by hand: one forward over each sequence and its references, and a backward over the sequence halves only. `deep_lift_shap` attributes the counts, the profile or the profile's negative entropy, and `pisa` one channel of the profile logits, over windows that grow with the receptive field of each output position instead of the full input. In float64 they match tangermeme to about 1e-13. On an RTX 5080, with 8 layers, 2,114 bp inputs and 20 references, DeepLIFT/SHAP is 2.5 to 6 times faster and PISA 9 to 27 times faster, from 512 down to 32 filters.
+	- Added `attribute` and `pisa` to `bpnetlite.attribute`. They use the fast engines for `BPNet` models and tangermeme otherwise. The first sequences are attributed both ways, and if the two disagree (Pearson correlation below 0.9999 or relative L2 distance above 1e-2), or the fast engine raises, a `RuntimeWarning` gives the reason and tangermeme attributes the rest. `attribute` defaults to float32, which under TF32 is about 5e-4 relative L2 from float64 for counts, product-rule profiles and negative entropy, on BPNet and ChromBPNet models alike, and about 25 times faster. Profiles attributed with the legacy rescale rule default to float64, because that rule is unreliable in float32. On a GPU it lowers tangermeme's batch size to what fits in memory.
+	- **Profile attributions change.** `ProfileWrapper` is now built from `torch.nn.Softmax` and tangermeme's `BilinearOp`, so DeepLIFT/SHAP attributes its `z * softmax(z)` with tangermeme's midpoint product and softmax rules, as cherimoya and PersonalBPNet do. Its output is unchanged. Before, it was built from `_ProfileLogitScaling`, which gets the rescale rule. That rule is incorrect here: it holds only for elementwise operations, and the softmax couples every position. It credited a logit that barely moves with the change other logits caused, with a multiplier `(z_x p_x - z_r p_r) / (z_x - z_r)` that grows without bound, and gave a logit that does not move no credit even when its term changes, so the attributions need not sum to the change in the output. Every profile attribution goes through the new rule: `bpnet attribute`, `bpnet marginalize`, `bpnetlite.attribute.deep_lift_shap` on a `ProfileWrapper`, and the fast engine.
+	- Added `profile_rule` to `ProfileWrapper`, `bpnetlite.fast_attribute.deep_lift_shap`, `bpnetlite.attribute.attribute` and `bpnet attribute`. The default, `"product"`, is the new rule. `"rescale"` is the old one, kept only to reproduce attributions from bpnet-lite 1.1.0 and earlier, and raises a `LegacyProfileRuleWarning` wherever it is used.
+	- `bpnetlite.attribute.attribute` takes `hypothetical`: True (the default) for hypothetical attributions, False for the attributions themselves, averaged over the references.
+	- Added `NegativeEntropyWrapper`, which attributes `sum(p * log p)` of the predicted profile. Its `torch.nn.LogSoftmax` uses the DeepLIFT rule tangermeme added in 1.7.0; without a rule, the log-softmax would be treated as linear and the attributions would not sum to the change in the negative entropy.
+	- tangermeme 1.7.0 or later is now required.
+
+
+command line
+------------
+
+	- `bpnet attribute` goes through `bpnetlite.attribute.attribute`, so it uses the fast engine for `BPNet` models; `"fast": false` in its parameters turns that off. `"profile_rule"` picks the profile's rule, `"product"` by default (`"rescale"` is legacy and incorrect), and `"negative_entropy"` is now a valid `output`.
+	- `bpnet marginalize` computes its attributions with `bpnetlite.attribute.attribute`, so a BPNet uses the fast engine and the profile the product rule, with seeded references.
+	- Added `bpnet pisa`, which writes PISA attributions of one profile channel for each locus to a memory-mapped `.npy` file, a chunk of sequences at a time, alongside the one-hot sequences and the loci's indices.
+
+
 Version 1.1.0
 =============
 

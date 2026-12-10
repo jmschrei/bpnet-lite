@@ -7,17 +7,12 @@ import torch
 import pandas
 import seaborn
 
-from bpnetlite.bpnet import _ProfileLogitScaling
-from bpnetlite.bpnet import CountWrapper
-from bpnetlite.bpnet import ProfileWrapper
-from bpnetlite.chrombpnet import _Log, _Exp
+from bpnetlite.attribute import attribute
 
 from tangermeme.io import read_meme
 from tangermeme.io import one_hot_encode
 
 from tangermeme.marginalize import marginalize
-from tangermeme.deep_lift_shap import deep_lift_shap
-from tangermeme.deep_lift_shap import _nonlinear
 
 from tangermeme.plot import plot_logo
 
@@ -74,7 +69,18 @@ def _plot_attributions(y, ylim, path, figsize=(10,3), **kwargs):
 	plt.close()
 
 
-def marginalization_report(model, motifs, X, output_dir, batch_size=64,  
+def _attribute(model, X, output, **kwargs):
+	"""`bpnetlite.attribute.attribute` as tangermeme's `marginalize` calls a
+	function, giving the attributions averaged over the references rather
+	than hypothetical ones. `attribute` uses the fast engine for a BPNet and
+	the product rule for the profile, and leaves the model's dtype as it
+	was."""
+
+	return attribute(model, X, output=output, hypothetical=False,
+		**kwargs).cpu()
+
+
+def marginalization_report(model, motifs, X, output_dir, batch_size=64,
 	attributions=True, minimal=False, device='cuda', verbose=False):
 	"""Create an HTML report showing the impact of each motif.
 
@@ -176,25 +182,16 @@ def marginalization_report(model, motifs, X, output_dir, batch_size=64,
 		c_after.append(y_counts_after)
 
 		if attributions:
-			Xp_attr_before, Xp_attr_after = marginalize(ProfileWrapper(
-				model.double()), X.double(), motif, func=deep_lift_shap, 
-				additional_nonlinear_ops={
-					_ProfileLogitScaling: _nonlinear,
-					_Log: _nonlinear,
-					_Exp: _nonlinear
-				}, 
-				n_shuffles=1, batch_size=batch_size, device=device)
+			# Seeded, so a report's attributions are reproducible.
+			Xp_attr_before, Xp_attr_after = marginalize(model, X, motif,
+				func=_attribute, additional_func_kwargs={"output": "profile"},
+				n_shuffles=1, batch_size=batch_size, device=device,
+				random_state=0)
 
-			Xc_attr_before, Xc_attr_after = marginalize(
-				CountWrapper(model).double(), X.double(), motif, 
-				func=deep_lift_shap, n_shuffles=1,
-				additional_nonlinear_ops={
-					_ProfileLogitScaling: _nonlinear,
-					_Log: _nonlinear,
-					_Exp: _nonlinear
-				}, 
-				batch_size=batch_size,
-				device=device)
+			Xc_attr_before, Xc_attr_after = marginalize(model, X, motif,
+				func=_attribute, additional_func_kwargs={"output": "counts"},
+				n_shuffles=1, batch_size=batch_size, device=device,
+				random_state=0)
 
 			ap_before.append(Xp_attr_before.mean(axis=0)[:, s:e].T)
 			ap_after.append(Xp_attr_after.mean(axis=0)[:, s:e].T)

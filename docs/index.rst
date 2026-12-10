@@ -54,6 +54,7 @@ Installation is as simple as `pip install bpnet-lite`.
 	
 	api/attribute.rst
 	api/bpnet.rst
+	api/fast_attribute.rst
 	api/io.rst
 	api/losses.rst
 	api/performance.rst
