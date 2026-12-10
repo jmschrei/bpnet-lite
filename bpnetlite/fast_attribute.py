@@ -380,15 +380,20 @@ def _check_inputs(X, references, K):
 
 def _plan(device, per_unit_bytes, max_units, fraction=0.35):
 	"""How many units of `per_unit_bytes` each fit in `fraction` of the
-	device memory available to this process."""
+	device memory free.
+
+	The allocator's cache is released first and not counted: blocks cached
+	by an earlier run, such as tangermeme's agreement check, often cannot be
+	reused at these shapes, so counting them oversizes the step. Under WSL,
+	where CUDA spills into system RAM instead of raising out-of-memory, an
+	oversized step ran about 15 times slower."""
 
 	if device.type != "cuda":
 		return min(max_units, 8)
 
+	torch.cuda.empty_cache()
 	free, _ = torch.cuda.mem_get_info(device)
-	available = (free + torch.cuda.memory_reserved(device)
-		- torch.cuda.memory_allocated(device))
-	return max(1, min(max_units, int(fraction * available // per_unit_bytes)))
+	return max(1, min(max_units, int(fraction * free // per_unit_bytes)))
 
 
 @torch.no_grad()

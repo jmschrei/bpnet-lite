@@ -421,3 +421,27 @@ def test_pisa_rejects_a_channel_out_of_range(model):
 	X, _ = _data(model)
 	with pytest.raises(ValueError, match="channel"):
 		bpattr.pisa(model, X, channel=2, device="cpu")
+
+
+def test_memory_planning_releases_and_ignores_the_allocator_cache(
+		model, monkeypatch):
+	# 10 GB cached but only 2 GB free: planning must release the cache and
+	# size from what is free afterwards, not count the cache as available.
+	state = {"free": 2e9, "reserved": 10e9}
+
+	def empty_cache():
+		state["free"] += state["reserved"] - 1e9
+		state["reserved"] = 1e9
+
+	monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+	monkeypatch.setattr(torch.cuda, "mem_get_info",
+		lambda device=None: (int(state["free"]), int(16e9)))
+	monkeypatch.setattr(torch.cuda, "memory_reserved",
+		lambda device=None: int(state["reserved"]))
+	monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+
+	assert fast_attribute._plan(torch.device("cuda"), 1e9, 32, fraction=1) == 11
+	state.update(free=2e9, reserved=10e9)
+	per_pair = 2 * ((4 * (model.n_layers + 1) + 4) * model.n_filters) * 100 * 4
+	assert bpattr._fitting_batch_size(model, 100, torch.float32, 10**9,
+		"cuda", fraction=1) == int(11e9 // per_pair)

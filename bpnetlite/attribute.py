@@ -188,6 +188,9 @@ def _fitting_batch_size(model, length, dtype, batch_size, device,
 	8-layer BPNet, measured, so 4 * (n_layers + 1) + 4 per row, two rows a
 	pair. The batch size does not change the attributions, since the
 	references of each pair are seeded by its index.
+
+	The allocator's cache is released first and not counted, as in
+	`bpnetlite.fast_attribute._plan`.
 	"""
 
 	device = torch.device(device)
@@ -199,10 +202,9 @@ def _fitting_batch_size(model, length, dtype, batch_size, device,
 	per_row = sum((4 * (m.n_layers + 1) + 4) * m.n_filters for m in models)
 	per_pair = 2 * per_row * length * torch.tensor([], dtype=dtype).element_size()
 
+	torch.cuda.empty_cache()
 	free, _ = torch.cuda.mem_get_info(device)
-	available = (free + torch.cuda.memory_reserved(device)
-		- torch.cuda.memory_allocated(device))
-	return max(1, min(batch_size, int(fraction * available // per_pair)))
+	return max(1, min(batch_size, int(fraction * free // per_pair)))
 
 
 def attribute(model, X, output="counts", fast=True, dtype=None,
