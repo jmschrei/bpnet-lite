@@ -242,10 +242,11 @@ def attribute(model, X, output="counts", fast=True, dtype=None,
 		Whether to use the fast path where it applies. Default is True.
 
 	dtype: torch.dtype or None, optional
-		The dtype to attribute in. None means float64 for the negative
-		entropy, for the profile with profile_rule="rescale" (whose rules
-		divide small differences of the logits), and for ChromBPNet models,
-		and float32 otherwise.
+		The dtype to attribute in. None means float64 for the profile with
+		profile_rule="rescale", whose rule divides small differences of the
+		logits and is unreliable in float32, and float32 otherwise. In
+		float32 under TF32 the other outputs are about 5e-4 relative L2
+		from float64, for BPNet and ChromBPNet models alike.
 
 	profile_rule: "product" or "rescale", optional
 		The DeepLIFT rule for the profile's ``z * softmax(z)``, as in
@@ -295,7 +296,6 @@ def _attribute(model, X, output, fast, dtype, n_shuffles, batch_size, device,
 	from bpnetlite.bpnet import LegacyProfileRuleWarning
 	from bpnetlite.bpnet import ProfileWrapper
 	from bpnetlite.bpnet import _check_profile_rule
-	from bpnetlite.chrombpnet import ChromBPNet
 	from bpnetlite import fast_attribute
 
 	wrappers = {"counts": CountWrapper,
@@ -311,9 +311,8 @@ def _attribute(model, X, output, fast, dtype, n_shuffles, batch_size, device,
 		_check_profile_rule(profile_rule, stacklevel=4)
 
 	if dtype is None:
-		float64 = (output == "negative_entropy" or (output == "profile"
-			and profile_rule == "rescale") or isinstance(model, ChromBPNet))
-		dtype = torch.float64 if float64 else torch.float32
+		dtype = (torch.float64 if output == "profile"
+			and profile_rule == "rescale" else torch.float32)
 
 	model = model.type(dtype)
 	with warnings.catch_warnings():

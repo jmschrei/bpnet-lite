@@ -832,9 +832,8 @@ elif args.cmd == 'attribute':
 	
 	idxs[~n_idxs] = False
 
-	# Negative-entropy attributions, rescale-rule profile attributions, and
-	# ChromBPNet's run in float64; a BPNet's counts and product-rule
-	# profiles in float32. With `fast`, a BPNet is attributed by the fast
+	# Attributions run in float32, except legacy rescale-rule profiles,
+	# which run in float64. With `fast`, a BPNet is attributed by the fast
 	# engine, checked against tangermeme on the first sequences.
 	X_attr = attribute(model, X, output=parameters['output'],
 		fast=parameters['fast'],

@@ -374,6 +374,7 @@ def test_attribute_rejects_an_unknown_profile_rule(model):
 @pytest.mark.parametrize("output,rule,dtype", [
 	("counts", "product", torch.float32),
 	("profile", "product", torch.float32),
+	("negative_entropy", "product", torch.float32),
 	("profile", "rescale", torch.float64)])
 def test_attribute_default_dtype(model, output, rule, dtype):
 	X, _ = _data(model, n=4)
